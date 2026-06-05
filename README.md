@@ -9,7 +9,7 @@ Twelve live dashboard cards, a full `bitcoin.conf` editor, Matrix Rain new-block
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 [![Python 3.8+](https://img.shields.io/badge/Python-3.8%2B-3776AB?logo=python&logoColor=white)](https://www.python.org/)
 [![Bitcoin](https://img.shields.io/badge/Bitcoin-Node%20Monitor-F7931A?logo=bitcoin&logoColor=white)](https://bitcoin.org)
-[![Open Source](https://img.shields.io/badge/Open%20Source-%E2%9D%A4-brightgreen)](https://github.com/CRTao/bitcoin-terminal)
+[![Open Source](https://img.shields.io/badge/Open%20Source-%E2%9D%A4-brightgreen)](https://github.com/atlas-ops-bot/bitcoin-terminal)
 [![Platform](https://img.shields.io/badge/Platform-macOS%20%7C%20Linux%20%7C%20Windows-lightgrey)]()
 [![TUI](https://img.shields.io/badge/Interface-Terminal%20TUI-black?logo=gnometerminal&logoColor=white)]()
 [![Built with Textual](https://img.shields.io/badge/Built%20with-Textual-blueviolet)](https://textual.textualize.io/)
@@ -54,7 +54,7 @@ Twelve live dashboard cards, a full `bitcoin.conf` editor, Matrix Rain new-block
 **One command — installs everything and launches the setup wizard:**
 
 ```bash
-curl -sL https://raw.githubusercontent.com/CRTao/bitcoin-terminal/main/install.sh | bash
+curl -sL https://raw.githubusercontent.com/atlas-ops-bot/bitcoin-terminal/main/install.sh | bash
 ```
 
 This will:
@@ -69,7 +69,7 @@ This will:
 <summary><strong>Manual install</strong></summary>
 
 ```bash
-git clone https://github.com/CRTao/bitcoin-terminal.git
+git clone https://github.com/atlas-ops-bot/bitcoin-terminal.git
 cd bitcoin-terminal
 ./run.sh
 ```
@@ -77,7 +77,7 @@ cd bitcoin-terminal
 Or step by step:
 
 ```bash
-git clone https://github.com/CRTao/bitcoin-terminal.git
+git clone https://github.com/atlas-ops-bot/bitcoin-terminal.git
 cd bitcoin-terminal
 python3 -m venv venv && source venv/bin/activate
 pip install -r requirements.txt
@@ -100,7 +100,7 @@ First launch runs the **setup wizard** automatically — it scans your system, f
 ### From source
 
 ```bash
-git clone https://github.com/CRTao/bitcoin-terminal.git
+git clone https://github.com/atlas-ops-bot/bitcoin-terminal.git
 cd bitcoin-terminal
 python3 -m venv venv
 source venv/bin/activate      # macOS / Linux
