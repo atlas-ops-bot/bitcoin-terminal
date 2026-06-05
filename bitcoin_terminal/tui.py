@@ -456,6 +456,8 @@ class NodeCard(Static):
             'ibd': blockchain.get('initialblockdownload', False),
             'size_gb': blockchain.get('size_on_disk', 0) / (1024**3),
             'pruned': blockchain.get('pruned', False),
+            'pruneheight': blockchain.get('pruneheight', 0),
+            'prune_target_gb': blockchain.get('prune_target_size', 0) / (1024**3),
             'version': network.get('version', 0),
             'subversion': network.get('subversion', ''),
             'uptime': uptime,
@@ -540,9 +542,23 @@ class NodeCard(Static):
         sz = self.data.get('size_gb', 0)
         st = Text()
         st.append(f"{sz:.1f} GB", style="white")
-        if self.data.get('pruned'):
-            st.append(" PRUNED", style=f"bold {SOFT_YELLOW}")
         t.add_row("Storage", st)
+
+        # Pruned vs full archival node — pruned nodes only retain recent
+        # blocks, so make the mode explicit rather than a subtle suffix.
+        mode = Text()
+        if self.data.get('pruned'):
+            mode.append("◆ PRUNED", style=f"bold {SOFT_YELLOW}")
+            tgt = self.data.get('prune_target_gb', 0)
+            if tgt > 0:
+                mode.append(f"  ~{tgt:.0f} GB target", style="dim")
+            t.add_row("Mode", mode)
+            ph = self.data.get('pruneheight', 0)
+            if ph > 0:
+                t.add_row("Oldest blk", Text(f"{ph:,}", style="dim"))
+        else:
+            mode.append("◆ FULL", style=f"bold {NEON_GREEN}")
+            t.add_row("Mode", mode)
 
         border = NEON_GREEN if fully_synced else BTC_ORANGE
         return Panel(t, title=f"[bold {BTC_ORANGE}]\u29eb NODE[/]",
@@ -2127,6 +2143,7 @@ class BitcoinTUI(App):
         self._display_settings = load_display_settings()
         self._last_good_data: Optional[Dict[str, Any]] = None
         self._consecutive_errors: int = 0
+        self._pruned_notified = False
 
     def compose(self) -> ComposeResult:
         yield Header(show_clock=False)
@@ -2300,6 +2317,23 @@ class BitcoinTUI(App):
         blocks = blockchain.get('blocks', 0)
         headers = blockchain.get('headers', 0)
         sync_info = self._sync_tracker.update(blocks, headers)
+
+        # One-time launch notice when the node is pruned: historical
+        # blocks below pruneheight are unavailable, which affects what
+        # the node (and this dashboard) can report.
+        if not self._pruned_notified and blocks > 0:
+            self._pruned_notified = True
+            if blockchain.get('pruned'):
+                ph = blockchain.get('pruneheight', 0)
+                tgt_gb = blockchain.get('prune_target_size', 0) / (1024**3)
+                detail = "Pruned node detected"
+                if tgt_gb > 0:
+                    detail += f" (target ~{tgt_gb:.0f} GB"
+                    detail += f", blocks below {ph:,} discarded)" if ph else ")"
+                elif ph:
+                    detail += f" (blocks below {ph:,} discarded)"
+                self.notify(detail, title="⧫ Pruned Node",
+                            severity="warning", timeout=8)
 
         # Consider "catching up" if >3 blocks behind headers,
         # even after IBD is complete (e.g. node was offline for hours)
