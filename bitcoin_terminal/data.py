@@ -39,6 +39,39 @@ def _fetch_json(url: str, timeout: int = 3) -> Optional[Any]:
         return None
 
 
+# ── Throttled fetcher ──────────────────────────────────────────────────
+# External APIs (CoinGecko, mempool.space) rate-limit aggressive polling.
+# Refreshing every 5s hits limits within minutes and causes hung
+# connections that pile up worker threads. We cache each endpoint's
+# response for a sensible TTL — the underlying data changes on the
+# order of minutes at most.
+
+_api_cache: Dict[str, Dict[str, Any]] = {}
+
+
+def _cached_call(key: str, ttl: float, fetcher):
+    """Return cached result if fresh, else call fetcher and cache it.
+
+    On fetch failure, return the last cached value (even if stale) so
+    the UI degrades gracefully instead of flickering to empty.
+    """
+    now = time.time()
+    entry = _api_cache.get(key)
+    if entry and (now - entry['ts']) < ttl:
+        return entry['value']
+    try:
+        value = fetcher()
+    except Exception:
+        value = None
+    if value:
+        _api_cache[key] = {'value': value, 'ts': now}
+        return value
+    # Fetch failed — return stale cache if we have one, else empty
+    if entry:
+        return entry['value']
+    return None
+
+
 # ── Supply & subsidy helpers ────────────────────────────────────────────
 
 MAX_SUPPLY = 21_000_000
@@ -99,7 +132,7 @@ def _save_price_cache(cache: Dict[str, Any]) -> None:
 _price_cache = _load_price_cache()
 
 
-def fetch_price() -> Dict[str, Any]:
+def _fetch_price_uncached() -> Dict[str, Any]:
     """Fetch BTC price from CoinGecko (has 24h change, market cap, ATH),
     fallback to mempool.space with cached CoinGecko enrichment."""
     global _price_cache
@@ -109,7 +142,7 @@ def fetch_price() -> Dict[str, Any]:
         'https://api.coingecko.com/api/v3/coins/bitcoin'
         '?localization=false&tickers=false&community_data=false'
         '&developer_data=false&sparkline=false',
-        timeout=8,
+        timeout=5,
     )
     if data and 'market_data' in data:
         md = data['market_data']
@@ -191,167 +224,237 @@ def fetch_price() -> Dict[str, Any]:
     return {}
 
 
-# ── Network tip cache ──────────────────────────────────────────────────
-# Stores the last known network tip height from mempool.space so we can
-# show accurate total blocks even before Bitcoin Core's header sync
-# finishes after a restart.
-_network_tip_height: int = 0
-_network_tip_ts: float = 0.0
+def fetch_price() -> Dict[str, Any]:
+    """Fetch BTC price, cached for 60s.
 
+    CoinGecko free tier rate-limits at ~10-30 calls/min. Refreshing every
+    5s would hit the limit within minutes and cause hung sockets.
+    """
+    result = _cached_call('price', 60.0, _fetch_price_uncached)
+    return result or {}
+
+
+# ── Network tip cache ──────────────────────────────────────────────────
 
 def fetch_network_tip() -> int:
-    """Fetch current network tip height from mempool.space.
-
-    Caches the result for 60 seconds to avoid hammering the API.
-    Returns cached value on failure.
-    """
-    global _network_tip_height, _network_tip_ts
-    now = time.time()
-    if _network_tip_height > 0 and (now - _network_tip_ts) < 60:
-        return _network_tip_height
-    data = _fetch_json('https://mempool.space/api/blocks/tip/height',
-                       timeout=3)
-    if isinstance(data, int) and data > 0:
-        _network_tip_height = data
-        _network_tip_ts = now
-    return _network_tip_height
+    """Fetch current network tip height from mempool.space (cached 60s)."""
+    def _fetch():
+        data = _fetch_json('https://mempool.space/api/blocks/tip/height',
+                           timeout=3)
+        if isinstance(data, int) and data > 0:
+            return data
+        return None
+    result = _cached_call('network_tip', 60.0, _fetch)
+    return result or 0
 
 
 def fetch_difficulty_adjustment() -> Dict[str, Any]:
-    """Fetch difficulty adjustment data from mempool.space."""
-    data = _fetch_json('https://mempool.space/api/v1/difficulty-adjustment')
-    if data:
-        return {
-            'progress': data.get('progressPercent', 0),
-            'change': data.get('difficultyChange', 0),
-            'estimated_retarget': data.get('estimatedRetargetDate', 0),
-            'remaining_blocks': data.get('remainingBlocks', 0),
-            'remaining_time': data.get('remainingTime', 0),
-            'previous_retarget': data.get('previousRetarget', 0),
-            'next_retarget_height': data.get('nextRetargetHeight', 0),
-        }
-    return {}
+    """Fetch difficulty adjustment data from mempool.space (cached 5m).
+
+    Difficulty adjustments happen every ~2 weeks — polling every 5s is
+    pure waste and burns rate-limit budget.
+    """
+    def _fetch():
+        data = _fetch_json(
+            'https://mempool.space/api/v1/difficulty-adjustment')
+        if data:
+            return {
+                'progress': data.get('progressPercent', 0),
+                'change': data.get('difficultyChange', 0),
+                'estimated_retarget': data.get('estimatedRetargetDate', 0),
+                'remaining_blocks': data.get('remainingBlocks', 0),
+                'remaining_time': data.get('remainingTime', 0),
+                'previous_retarget': data.get('previousRetarget', 0),
+                'next_retarget_height': data.get('nextRetargetHeight', 0),
+            }
+        return None
+    result = _cached_call('difficulty_adj', 300.0, _fetch)
+    return result or {}
 
 
 def fetch_hashrate() -> Dict[str, Any]:
-    """Fetch network hashrate from mempool.space."""
-    data = _fetch_json('https://mempool.space/api/v1/mining/hashrate/1m')
-    if data and 'currentHashrate' in data:
-        result = {
-            'hashrate': data['currentHashrate'],
-            'difficulty': data.get('currentDifficulty', 0),
-        }
-        # Derive ATH from historical data
-        hr_list = data.get('hashrates', [])
-        if hr_list:
-            ath = max(h.get('avgHashrate', 0) for h in hr_list)
-            if ath > 0:
-                result['hashrate_ath'] = ath
-        return result
-    return {}
+    """Fetch network hashrate from mempool.space (cached 5m)."""
+    def _fetch():
+        data = _fetch_json(
+            'https://mempool.space/api/v1/mining/hashrate/1m')
+        if data and 'currentHashrate' in data:
+            result = {
+                'hashrate': data['currentHashrate'],
+                'difficulty': data.get('currentDifficulty', 0),
+            }
+            hr_list = data.get('hashrates', [])
+            if hr_list:
+                ath = max(h.get('avgHashrate', 0) for h in hr_list)
+                if ath > 0:
+                    result['hashrate_ath'] = ath
+            return result
+        return None
+    result = _cached_call('hashrate', 300.0, _fetch)
+    return result or {}
 
 
 def fetch_recommended_fees() -> Dict[str, Any]:
-    """Fetch recommended fee rates from mempool.space."""
-    data = _fetch_json('https://mempool.space/api/v1/fees/recommended')
-    if data:
-        return {
-            'fastest': data.get('fastestFee', 0),
-            'half_hour': data.get('halfHourFee', 0),
-            'hour': data.get('hourFee', 0),
-            'economy': data.get('economyFee', 0),
-            'minimum': data.get('minimumFee', 0),
-        }
-    return {}
+    """Fetch recommended fee rates from mempool.space (cached 30s)."""
+    def _fetch():
+        data = _fetch_json('https://mempool.space/api/v1/fees/recommended')
+        if data:
+            return {
+                'fastest': data.get('fastestFee', 0),
+                'half_hour': data.get('halfHourFee', 0),
+                'hour': data.get('hourFee', 0),
+                'economy': data.get('economyFee', 0),
+                'minimum': data.get('minimumFee', 0),
+            }
+        return None
+    result = _cached_call('fees', 30.0, _fetch)
+    return result or {}
 
 
 # ── System metrics ─────────────────────────────────────────────────────
 
-def _macos_cpu_temp() -> Optional[float]:
-    """Read CPU die temperature on macOS via IOHIDEventSystemClient."""
+# Cached CPU temperature — reading via IOHID is expensive and involves
+# kernel resources, so we only refresh it periodically.
+_CPU_TEMP_CACHE: Dict[str, float] = {'value': 0.0, 'ts': 0.0}
+_CPU_TEMP_TTL = 30.0  # seconds
+
+# Lazily-initialized IOKit / CoreFoundation bindings. Loading libraries
+# and setting ctypes prototypes on every call is wasteful; do it once.
+_iokit = None
+_cf = None
+_iokit_load_failed = False
+
+
+def _init_iokit_bindings() -> bool:
+    """Load and configure IOKit/CoreFoundation bindings once."""
+    global _iokit, _cf, _iokit_load_failed
+    if _iokit_load_failed:
+        return False
+    if _iokit is not None and _cf is not None:
+        return True
+    try:
+        _iokit = ctypes.cdll.LoadLibrary(ctypes.util.find_library('IOKit'))
+        _cf = ctypes.cdll.LoadLibrary(
+            ctypes.util.find_library('CoreFoundation'))
+
+        _iokit.IOHIDEventSystemClientCreate.restype = ctypes.c_void_p
+        _iokit.IOHIDEventSystemClientCreate.argtypes = [ctypes.c_void_p]
+        _iokit.IOHIDEventSystemClientCopyServices.restype = ctypes.c_void_p
+        _iokit.IOHIDEventSystemClientCopyServices.argtypes = [ctypes.c_void_p]
+        _iokit.IOHIDServiceClientCopyProperty.restype = ctypes.c_void_p
+        _iokit.IOHIDServiceClientCopyProperty.argtypes = [
+            ctypes.c_void_p, ctypes.c_void_p]
+        _iokit.IOHIDServiceClientCopyEvent.restype = ctypes.c_void_p
+        _iokit.IOHIDServiceClientCopyEvent.argtypes = [
+            ctypes.c_void_p, ctypes.c_int64, ctypes.c_int32, ctypes.c_int64]
+        _iokit.IOHIDEventGetFloatValue.restype = ctypes.c_double
+        _iokit.IOHIDEventGetFloatValue.argtypes = [
+            ctypes.c_void_p, ctypes.c_int32]
+
+        _cf.CFArrayGetCount.restype = ctypes.c_long
+        _cf.CFArrayGetCount.argtypes = [ctypes.c_void_p]
+        _cf.CFArrayGetValueAtIndex.restype = ctypes.c_void_p
+        _cf.CFArrayGetValueAtIndex.argtypes = [
+            ctypes.c_void_p, ctypes.c_long]
+        _cf.CFStringCreateWithCString.restype = ctypes.c_void_p
+        _cf.CFStringCreateWithCString.argtypes = [
+            ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32]
+        _cf.CFStringGetCString.restype = ctypes.c_bool
+        _cf.CFStringGetCString.argtypes = [
+            ctypes.c_void_p, ctypes.c_char_p, ctypes.c_long, ctypes.c_uint32]
+        _cf.CFRelease.argtypes = [ctypes.c_void_p]
+        return True
+    except Exception:
+        _iokit_load_failed = True
+        _iokit = None
+        _cf = None
+        return False
+
+
+def _macos_cpu_temp_uncached() -> Optional[float]:
+    """Read CPU die temperature on macOS via IOHIDEventSystemClient.
+
+    All CF/IOKit objects returned by Create/Copy functions are released
+    to avoid leaking kernel resources — leaking these has been observed
+    to slow the entire system over time.
+    """
     if platform.system() != 'Darwin':
         return None
+    if not _init_iokit_bindings():
+        return None
+
+    kCFStringEncodingUTF8 = 0x08000100
+    kIOHIDEventTypeTemperature = 15
+
+    client = _iokit.IOHIDEventSystemClientCreate(0)
+    if not client:
+        return None
+
+    services = None
+    product_key = None
     try:
-        iokit = ctypes.cdll.LoadLibrary(ctypes.util.find_library('IOKit'))
-        cf = ctypes.cdll.LoadLibrary(ctypes.util.find_library('CoreFoundation'))
-
-        iokit.IOHIDEventSystemClientCreate.restype = ctypes.c_void_p
-        iokit.IOHIDEventSystemClientCreate.argtypes = [ctypes.c_void_p]
-        client = iokit.IOHIDEventSystemClientCreate(0)
-        if not client:
-            return None
-
-        iokit.IOHIDEventSystemClientCopyServices.restype = ctypes.c_void_p
-        iokit.IOHIDEventSystemClientCopyServices.argtypes = [ctypes.c_void_p]
-        services = iokit.IOHIDEventSystemClientCopyServices(client)
+        services = _iokit.IOHIDEventSystemClientCopyServices(client)
         if not services:
             return None
 
-        cf.CFArrayGetCount.restype = ctypes.c_long
-        cf.CFArrayGetCount.argtypes = [ctypes.c_void_p]
-        cf.CFArrayGetValueAtIndex.restype = ctypes.c_void_p
-        cf.CFArrayGetValueAtIndex.argtypes = [ctypes.c_void_p, ctypes.c_long]
-
-        iokit.IOHIDServiceClientCopyProperty.restype = ctypes.c_void_p
-        iokit.IOHIDServiceClientCopyProperty.argtypes = [
-            ctypes.c_void_p, ctypes.c_void_p]
-        iokit.IOHIDServiceClientCopyEvent.restype = ctypes.c_void_p
-        iokit.IOHIDServiceClientCopyEvent.argtypes = [
-            ctypes.c_void_p, ctypes.c_int64, ctypes.c_int32, ctypes.c_int64]
-        iokit.IOHIDEventGetFloatValue.restype = ctypes.c_double
-        iokit.IOHIDEventGetFloatValue.argtypes = [
-            ctypes.c_void_p, ctypes.c_int32]
-
-        cf.CFStringCreateWithCString.restype = ctypes.c_void_p
-        cf.CFStringCreateWithCString.argtypes = [
-            ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32]
-        cf.CFStringGetCString.restype = ctypes.c_bool
-        cf.CFStringGetCString.argtypes = [
-            ctypes.c_void_p, ctypes.c_char_p, ctypes.c_long, ctypes.c_uint32]
-        cf.CFRelease.argtypes = [ctypes.c_void_p]
-
-        kCFStringEncodingUTF8 = 0x08000100
-        kIOHIDEventTypeTemperature = 15
-        product_key = cf.CFStringCreateWithCString(
+        product_key = _cf.CFStringCreateWithCString(
             None, b'Product', kCFStringEncodingUTF8)
+        if not product_key:
+            return None
 
-        count = cf.CFArrayGetCount(services)
+        count = _cf.CFArrayGetCount(services)
         die_temps = []
+        buf = ctypes.create_string_buffer(256)
 
         for i in range(count):
-            sc = cf.CFArrayGetValueAtIndex(services, i)
+            sc = _cf.CFArrayGetValueAtIndex(services, i)
             if not sc:
                 continue
-            name_cf = iokit.IOHIDServiceClientCopyProperty(sc, product_key)
+            name_cf = _iokit.IOHIDServiceClientCopyProperty(sc, product_key)
             if not name_cf:
                 continue
-            buf = ctypes.create_string_buffer(256)
-            ok = cf.CFStringGetCString(
+            ok = _cf.CFStringGetCString(
                 name_cf, buf, 256, kCFStringEncodingUTF8)
-            cf.CFRelease(name_cf)
+            _cf.CFRelease(name_cf)
             if not ok:
                 continue
             name = buf.value.decode('utf-8', errors='replace')
 
-            event = iokit.IOHIDServiceClientCopyEvent(
+            event = _iokit.IOHIDServiceClientCopyEvent(
                 sc, kIOHIDEventTypeTemperature, 0, 0)
             if not event:
                 continue
-            temp = iokit.IOHIDEventGetFloatValue(
+            temp = _iokit.IOHIDEventGetFloatValue(
                 event, kIOHIDEventTypeTemperature << 16)
-            cf.CFRelease(event)
+            _cf.CFRelease(event)
 
             if 0 < temp < 130 and 'tdie' in name.lower():
                 die_temps.append(temp)
-
-        cf.CFRelease(product_key)
-        cf.CFRelease(services)
 
         if die_temps:
             return sum(die_temps) / len(die_temps)
         return None
     except Exception:
         return None
+    finally:
+        if product_key:
+            _cf.CFRelease(product_key)
+        if services:
+            _cf.CFRelease(services)
+        # IOHIDEventSystemClientCreate transfers ownership — must release
+        # or we leak a mach port + kernel resources on every call.
+        _cf.CFRelease(client)
+
+
+def _macos_cpu_temp() -> Optional[float]:
+    """Cached wrapper around _macos_cpu_temp_uncached."""
+    now = time.time()
+    if now - _CPU_TEMP_CACHE['ts'] < _CPU_TEMP_TTL:
+        v = _CPU_TEMP_CACHE['value']
+        return v if v > 0 else None
+    temp = _macos_cpu_temp_uncached()
+    _CPU_TEMP_CACHE['ts'] = now
+    _CPU_TEMP_CACHE['value'] = temp if temp else 0.0
+    return temp
 
 
 def fetch_system_metrics(datadir: Optional[str] = None) -> Dict[str, Any]:
@@ -668,41 +771,57 @@ class PeerTracker:
             if info['last_seen'] >= twenty_four_ago:
                 unique_24h.add(key)
 
-        # Connection count stats from snapshots
-        if self._conn_snapshots:
-            counts = [s[1] for s in self._conn_snapshots]
-            peak = max(counts)
-            minimum = min(counts)
-            avg = sum(counts) / len(counts)
+        # Connection count stats from snapshots — single pass.
+        peak = 0
+        minimum = 0
+        total = 0
+        peak_1h = 0
+        peak_24h = 0
+        total_24h = 0
+        count_24h = 0
+        first = True
+        for ts, cnt, _, _ in self._conn_snapshots:
+            if first:
+                peak = minimum = cnt
+                first = False
+            else:
+                if cnt > peak:
+                    peak = cnt
+                elif cnt < minimum:
+                    minimum = cnt
+            total += cnt
+            if ts >= twenty_four_ago:
+                total_24h += cnt
+                count_24h += 1
+                if cnt > peak_24h:
+                    peak_24h = cnt
+                if ts >= one_hour_ago and cnt > peak_1h:
+                    peak_1h = cnt
+        snap_count = len(self._conn_snapshots)
+        avg = (total / snap_count) if snap_count else 0
+        avg_24h = (total_24h / count_24h) if count_24h else avg
+        if not count_24h:
+            peak_24h = peak
+        if peak_1h == 0:
+            peak_1h = peak
 
-            # 24h / 1h subsets
-            counts_24h = [s[1] for s in self._conn_snapshots
-                          if s[0] >= twenty_four_ago]
-            counts_1h = [s[1] for s in self._conn_snapshots
-                         if s[0] >= one_hour_ago]
-            peak_24h = max(counts_24h) if counts_24h else peak
-            peak_1h = max(counts_1h) if counts_1h else peak
-            avg_24h = (sum(counts_24h) / len(counts_24h)) if counts_24h else avg
-        else:
-            peak = minimum = avg = peak_24h = peak_1h = avg_24h = 0
-
-        # Churn rates (per hour)
-        connects_1h = sum(
-            1 for ts, ev in self._churn_events
-            if ts >= one_hour_ago and ev == 'connect'
-        )
-        disconnects_1h = sum(
-            1 for ts, ev in self._churn_events
-            if ts >= one_hour_ago and ev == 'disconnect'
-        )
-        connects_24h = sum(
-            1 for ts, ev in self._churn_events
-            if ts >= twenty_four_ago and ev == 'connect'
-        )
-        disconnects_24h = sum(
-            1 for ts, ev in self._churn_events
-            if ts >= twenty_four_ago and ev == 'disconnect'
-        )
+        # Churn rates — single pass through the deque instead of 4.
+        connects_1h = 0
+        disconnects_1h = 0
+        connects_24h = 0
+        disconnects_24h = 0
+        for ts, ev in self._churn_events:
+            if ts < twenty_four_ago:
+                continue
+            in_1h = ts >= one_hour_ago
+            if ev == 'connect':
+                connects_24h += 1
+                if in_1h:
+                    connects_1h += 1
+            elif ev == 'disconnect':
+                disconnects_24h += 1
+                if in_1h:
+                    disconnects_1h += 1
 
         # Bandwidth rates
         rx_rate = tx_rate = 0.0
@@ -881,6 +1000,9 @@ class RPCMonitor:
         self._read_new_lines()
         return self._build_stats(now)
 
+    _MAX_READ = 512 * 1024   # bytes per refresh cycle
+    _SKIP_AHEAD = 8 * 1024 * 1024  # if farther than this behind, skip
+
     def _read_new_lines(self):
         """Read new lines from debug.log since last position."""
         if not self._log_path or not self._log_path.exists():
@@ -891,10 +1013,10 @@ class RPCMonitor:
         except OSError:
             return
 
-        # On first read, scan last ~1MB to catch recent HTTP entries
+        # On first read, scan last ~512KB to catch recent HTTP entries
         if not self._initialized:
             self._initialized = True
-            start_pos = max(0, file_size - 1_048_576)
+            start_pos = max(0, file_size - self._MAX_READ)
             self._file_pos = start_pos
 
         # File was truncated/rotated
@@ -904,12 +1026,18 @@ class RPCMonitor:
         if file_size <= self._file_pos:
             return
 
+        # If we're miles behind (e.g. Bitcoin Core is generating log
+        # data faster than we're consuming it, or the terminal was
+        # sleeping), jump forward to avoid a permanent CPU/IO backlog.
+        behind = file_size - self._file_pos
+        if behind > self._SKIP_AHEAD:
+            self._file_pos = file_size - self._MAX_READ
+
         try:
             with open(self._log_path, 'r',
                        encoding='utf-8', errors='replace') as f:
                 f.seek(self._file_pos)
-                # Read remaining bytes (up to 1MB per cycle)
-                to_read = min(file_size - self._file_pos, 1_048_576)
+                to_read = min(file_size - self._file_pos, self._MAX_READ)
                 chunk = f.read(to_read)
                 self._file_pos = f.tell()
         except (OSError, IOError):
@@ -987,6 +1115,7 @@ class RPCMonitor:
         """Build RPC connection statistics."""
         one_hour_ago = now - 3600
         twenty_four_ago = now - 86400
+        five_min_ago = now - 300
 
         # Filter method calls list for 1h window
         filtered = deque(
@@ -996,35 +1125,48 @@ class RPCMonitor:
         )
         self._method_counts_1h = filtered
 
-        # Connections by time window
-        accepts_1h = sum(
-            1 for ts, ev, _ in self._events
-            if ts >= one_hour_ago and ev == 'accept'
-        )
-        accepts_24h = sum(
-            1 for ts, ev, _ in self._events
-            if ts >= twenty_four_ago and ev == 'accept'
-        )
+        # Single-pass scan of events for all window counters. The
+        # previous code walked self._events up to 4 times per refresh,
+        # which — with the 100k-item cap and 5s cadence — was the top
+        # CPU consumer on the worker thread.
+        accepts_1h = 0
+        accepts_24h = 0
+        recent_accepts = 0
+        non_local_recent = 0
+        last_conn_ts = 0.0
+        for ts, ev, detail in self._events:
+            if ev != 'accept':
+                continue
+            if ts >= twenty_four_ago:
+                accepts_24h += 1
+                if ts >= one_hour_ago:
+                    accepts_1h += 1
+                    if ts >= five_min_ago:
+                        recent_accepts += 1
+                        if detail not in ('127.0.0.1', '::1', 'localhost'):
+                            non_local_recent += 1
+            if ts > last_conn_ts:
+                last_conn_ts = ts
 
         # Unique IPs by window
         ips_1h = set()
         ips_24h = set()
         ips_all = set(self._rpc_ips.keys())
         for ip, info in self._rpc_ips.items():
-            if info['last_seen'] >= one_hour_ago:
-                ips_1h.add(ip)
-            if info['last_seen'] >= twenty_four_ago:
+            last_seen = info['last_seen']
+            if last_seen >= twenty_four_ago:
                 ips_24h.add(ip)
+                if last_seen >= one_hour_ago:
+                    ips_1h.add(ip)
 
         # Auth failures by window
-        auth_fails_1h = sum(
-            1 for ts, _ in self._auth_failures
-            if ts >= one_hour_ago
-        )
-        auth_fails_24h = sum(
-            1 for ts, _ in self._auth_failures
-            if ts >= twenty_four_ago
-        )
+        auth_fails_1h = 0
+        auth_fails_24h = 0
+        for ts, _ in self._auth_failures:
+            if ts >= twenty_four_ago:
+                auth_fails_24h += 1
+                if ts >= one_hour_ago:
+                    auth_fails_1h += 1
         auth_fails_all = len(self._auth_failures)
 
         # Recent auth failure details (last 5)
@@ -1047,11 +1189,6 @@ class RPCMonitor:
         total_calls_1h = sum(methods_1h.values())
 
         # Connection rate (per minute, last 5 min)
-        five_min_ago = now - 300
-        recent_accepts = sum(
-            1 for ts, ev, _ in self._events
-            if ts >= five_min_ago and ev == 'accept'
-        )
         conn_rate_per_min = recent_accepts / 5.0 if recent_accepts else 0
 
         # Security checks
@@ -1067,15 +1204,7 @@ class RPCMonitor:
                 'msg': 'Possible brute-force: '
                        f'{auth_fails_1h} failures in 1h',
             })
-        # Only alert on high rate from non-localhost sources
-        non_local_rate = 0
-        if conn_rate_per_min > 0:
-            non_local_recent = sum(
-                1 for ts, ev, detail in self._events
-                if ts >= five_min_ago and ev == 'accept'
-                and detail not in ('127.0.0.1', '::1', 'localhost')
-            )
-            non_local_rate = non_local_recent / 5.0
+        non_local_rate = non_local_recent / 5.0
         if non_local_rate > 20:
             self._alerts.append({
                 'level': 'warning',
@@ -1107,13 +1236,6 @@ class RPCMonitor:
             self._rpc_ips.items(),
             key=lambda x: x[1]['count'], reverse=True
         )[:5]
-
-        # Last connection timestamp
-        last_conn_ts = 0.0
-        for ts, ev, _ in reversed(self._events):
-            if ev == 'accept':
-                last_conn_ts = ts
-                break
 
         return {
             # Connection counts

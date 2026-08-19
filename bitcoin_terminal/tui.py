@@ -26,6 +26,8 @@ from bitcoin_terminal.config_screen import ConfigScreen
 from bitcoin_terminal.display_settings import (
     load_display_settings, DisplaySettingsScreen,
 )
+from bitcoin_terminal.versions import VersionChecker
+from bitcoin_terminal.versions_screen import VersionsScreen
 import pyfiglet
 
 from bitcoin_terminal.ansi_utils import (
@@ -2127,6 +2129,13 @@ class BitcoinTUI(App):
         self._display_settings = load_display_settings()
         self._last_good_data: Optional[Dict[str, Any]] = None
         self._consecutive_errors: int = 0
+        # Guards against overlapping refresh workers. Textual's
+        # `exclusive=True` only cancels the *state* of a prior thread
+        # worker — it cannot actually interrupt a Python thread blocked
+        # on socket I/O. Without this flag, a hung external HTTP call
+        # would let subsequent refreshes stack up N threads deep, each
+        # holding open sockets and ~8MB of stack.
+        self._fetch_in_progress = False
 
     def compose(self) -> ComposeResult:
         yield Header(show_clock=False)
@@ -2227,25 +2236,36 @@ class BitcoinTUI(App):
         self.set_interval(self._refresh_interval, self.refresh_data)
 
     def refresh_data(self) -> None:
-        if self.rpc and not self._shutting_down:
-            self.run_worker(self._fetch_and_update, thread=True,
-                            exclusive=True)
-
-    def _fetch_and_update(self) -> None:
         if not self.rpc or self._shutting_down:
             return
-        data = _fetch_all_data(self.rpc,
-                               datadir=str(self.datadir)
-                               if self.datadir else None)
-        # Update P2P peer tracker (thread-safe: only called from worker)
-        peers = data.get('peers', [])
-        network = data.get('network', {})
-        if peers or network:
-            data['peer_stats'] = self._peer_tracker.update(peers, network)
-        # Update RPC monitor from debug.log
-        data['rpc_stats'] = self._rpc_monitor.update()
-        if not self._shutting_down:
-            self.call_from_thread(self._apply_data, data)
+        # Skip this tick entirely if the previous refresh hasn't come
+        # back yet — usually because an external HTTP call is stuck.
+        # Better to show stale data for one cycle than to spawn a
+        # second thread on top of a stuck one.
+        if self._fetch_in_progress:
+            return
+        self._fetch_in_progress = True
+        self.run_worker(self._fetch_and_update, thread=True,
+                        exclusive=True)
+
+    def _fetch_and_update(self) -> None:
+        try:
+            if not self.rpc or self._shutting_down:
+                return
+            data = _fetch_all_data(self.rpc,
+                                   datadir=str(self.datadir)
+                                   if self.datadir else None)
+            # Peer tracker: thread-safe (only called from worker)
+            peers = data.get('peers', [])
+            network = data.get('network', {})
+            if peers or network:
+                data['peer_stats'] = self._peer_tracker.update(peers, network)
+            # RPC monitor from debug.log
+            data['rpc_stats'] = self._rpc_monitor.update()
+            if not self._shutting_down:
+                self.call_from_thread(self._apply_data, data)
+        finally:
+            self._fetch_in_progress = False
 
     def _apply_data(self, data: Dict[str, Any]) -> None:
         if self._shutting_down:

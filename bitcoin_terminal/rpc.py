@@ -6,8 +6,9 @@ Supports password auth, rpcauth, and .cookie file auth
 
 import json
 import base64
-import urllib.request
-import urllib.error
+import http.client
+import socket
+import threading
 from typing import Dict, Any, Tuple
 from pathlib import Path
 
@@ -31,6 +32,13 @@ class BitcoinRPC:
         self.auth_method = 'none'
         if user and password:
             self.auth_method = 'cookie' if user == '__cookie__' else 'password'
+        # Persistent HTTP connection (keep-alive) to avoid opening a
+        # fresh socket per RPC call. Bitcoin Core supports HTTP/1.1
+        # keep-alive; without this the dashboard opens ~15 sockets every
+        # 5 seconds, which piles up in TIME_WAIT and stresses the
+        # kernel's ephemeral port table.
+        self._conn: 'http.client.HTTPConnection | None' = None
+        self._conn_lock = threading.Lock()
 
     @classmethod
     def from_datadir(cls, datadir: Path, env_config: dict = None) -> 'BitcoinRPC':
@@ -138,53 +146,88 @@ class BitcoinRPC:
             return f'Basic {credentials}'
         return ''
 
+    def _close_conn(self):
+        """Close the persistent connection (called on error)."""
+        if self._conn is not None:
+            try:
+                self._conn.close()
+            except Exception:
+                pass
+            self._conn = None
+
     def call(self, method: str, params: list = None) -> Any:
-        """Make RPC call to Bitcoin Core"""
+        """Make RPC call to Bitcoin Core using a persistent connection."""
         if params is None:
             params = []
 
         self._id_counter += 1
 
-        payload = {
+        body = json.dumps({
             'jsonrpc': '2.0',
             'id': self._id_counter,
             'method': method,
-            'params': params
+            'params': params,
+        }).encode('utf-8')
+
+        headers = {
+            'Content-Type': 'application/json',
+            'Content-Length': str(len(body)),
+            'Connection': 'keep-alive',
+            'Host': f"{self.host}:{self.port}",
         }
-
-        req = urllib.request.Request(
-            self.url,
-            data=json.dumps(payload).encode('utf-8'),
-            headers={'Content-Type': 'application/json'}
-        )
-
         auth = self._get_auth_header()
         if auth:
-            req.add_header('Authorization', auth)
+            headers['Authorization'] = auth
 
-        try:
-            with urllib.request.urlopen(req, timeout=5) as response:
-                result = json.loads(response.read().decode('utf-8'))
-                if 'error' in result and result['error']:
-                    raise Exception(
-                        f"RPC Error ({method}): {result['error']}")
-                return result.get('result')
-        except urllib.error.HTTPError as e:
-            if e.code == 401:
-                raise ConnectionError(
-                    f"Authentication failed (HTTP 401). "
-                    f"Auth method: {self.auth_method}. "
-                    f"Check rpcuser/rpcpassword in bitcoin.conf "
-                    f"or ensure .cookie file is readable."
-                )
-            elif e.code == 403:
-                raise ConnectionError(
-                    f"Access forbidden (HTTP 403). "
-                    f"Check rpcallowip in bitcoin.conf."
-                )
-            raise ConnectionError(f"HTTP Error {e.code}: {e.reason}")
-        except urllib.error.URLError as e:
-            raise ConnectionError(f"Cannot connect to {self.url}: {e.reason}")
+        # Serialize access to the persistent connection — http.client
+        # is not thread-safe, and refresh_data can overlap with other
+        # occasional callers (e.g. config screen).
+        with self._conn_lock:
+            for attempt in (1, 2):
+                try:
+                    if self._conn is None:
+                        self._conn = http.client.HTTPConnection(
+                            self.host, self.port, timeout=5)
+                    self._conn.request('POST', '/', body=body,
+                                       headers=headers)
+                    response = self._conn.getresponse()
+                    data = response.read()
+                    status = response.status
+                    # Drain "Connection: close" hints so we don't reuse
+                    # a socket the server just dropped.
+                    if response.will_close:
+                        self._close_conn()
+
+                    if status == 401:
+                        raise ConnectionError(
+                            f"Authentication failed (HTTP 401). "
+                            f"Auth method: {self.auth_method}. "
+                            f"Check rpcuser/rpcpassword in bitcoin.conf "
+                            f"or ensure .cookie file is readable."
+                        )
+                    if status == 403:
+                        raise ConnectionError(
+                            "Access forbidden (HTTP 403). "
+                            "Check rpcallowip in bitcoin.conf."
+                        )
+                    if status >= 400 and status != 500:
+                        # 500 is used by bitcoind to wrap JSON-RPC errors
+                        raise ConnectionError(
+                            f"HTTP Error {status}: {response.reason}")
+
+                    result = json.loads(data.decode('utf-8'))
+                    if 'error' in result and result['error']:
+                        raise Exception(
+                            f"RPC Error ({method}): {result['error']}")
+                    return result.get('result')
+                except (http.client.HTTPException, ConnectionResetError,
+                        BrokenPipeError, socket.timeout, OSError) as e:
+                    # Stale connection — close and retry once.
+                    self._close_conn()
+                    if attempt == 2:
+                        raise ConnectionError(
+                            f"Cannot connect to {self.url}: {e}")
+                    continue
 
     def getblockchaininfo(self) -> Dict:
         return self.call('getblockchaininfo')

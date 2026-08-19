@@ -4,8 +4,14 @@ Smart launcher: runs setup wizard on first run, then launches TUI
 """
 
 import sys
+import socket
 import argparse
 from pathlib import Path
+
+# Global default socket timeout — belt-and-suspenders guard so that any
+# network call missing an explicit timeout can't wedge a worker thread
+# forever. Individual callers still set tighter per-call timeouts.
+socket.setdefaulttimeout(10)
 from bitcoin_terminal.scanner import BitcoinScanner
 from bitcoin_terminal.tui import BitcoinTUI
 from bitcoin_terminal.config import Config

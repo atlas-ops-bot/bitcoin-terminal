@@ -7,6 +7,19 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ---
 
+## [0.1.0-beta.6] — 2026-08-19
+
+### Fixed
+
+- **macOS-wide freeze after long uptime — leaked IOKit client per temperature read** — `_macos_cpu_temp()` called `IOHIDEventSystemClientCreate()` every 5s and never released the returned CF object. Leaked ~17,000 mach ports per 24h; WindowServer/coreservicesd degrade progressively as they pile up, which read as mouse lag and eventual system freeze. Now released via a `try/finally`, ctypes bindings cached at module level, and the reading itself is memoised for 30 s
+- **Worker-thread pileup on slow external HTTP** — Textual's `exclusive=True` only cancels a thread worker's *state*; a Python thread blocked in `socket.recv` keeps running. When CoinGecko/mempool.space stalled, refreshes stacked new threads on top of hung ones, each holding sockets and ~8 MB of stack. Added an explicit `_fetch_in_progress` flag that skips the tick when a prior refresh hasn't returned, plus a global `socket.setdefaulttimeout(10)` backstop
+- **CoinGecko rate-limit spiral** — Every 5s the app hit CoinGecko + 4× mempool.space endpoints (~60 calls/min), well above CoinGecko's free-tier limit. Throttled connections then stalled worker threads. New `_cached_call` helper wraps each endpoint with a TTL (price 60 s, hashrate/difficulty 300 s, fees 30 s, network tip 60 s) and returns the last good value on fetch failure so the UI degrades gracefully instead of blanking
+- **Socket churn on RPC calls** — `urllib.request.urlopen` opened a fresh TCP connection per RPC call — ~15 sockets into `TIME_WAIT` every 5 s. Replaced with a persistent `http.client.HTTPConnection` (HTTP/1.1 keep-alive) guarded by a lock, with a one-shot retry on stale-connection errors
+- **O(N)·k CPU burn in `_build_stats`** — `RPCMonitor._build_stats` walked its 100k-item event deque up to 4× per refresh; `PeerTracker._build_stats` walked its churn/snapshot deques similarly. Rewritten as single-pass loops that compute every window counter in one iteration
+- **debug.log runaway backfill** — `RPCMonitor._read_new_lines` capped each cycle at 1 MB but never skipped ahead if the log grew faster than we consumed it. On chatty nodes the backlog was permanent. Now skips forward to the tail when > 8 MB behind
+
+---
+
 ## [0.1.0-beta.5] — 2026-04-02
 
 ### Fixed
@@ -81,6 +94,7 @@ First public beta release.
 
 ---
 
+[0.1.0-beta.6]: https://github.com/atlas-ops-bot/bitcoin-terminal/compare/v0.1.0-beta.5...v0.1.0-beta.6
 [0.1.0-beta.5]: https://github.com/atlas-ops-bot/bitcoin-terminal/compare/v0.1.0-beta.4...v0.1.0-beta.5
 [0.1.0-beta.4]: https://github.com/atlas-ops-bot/bitcoin-terminal/compare/v0.1.0-beta.3...v0.1.0-beta.4
 [0.1.0-beta.3]: https://github.com/atlas-ops-bot/bitcoin-terminal/compare/v0.1.0-beta.2...v0.1.0-beta.3
