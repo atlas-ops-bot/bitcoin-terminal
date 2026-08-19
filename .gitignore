@@ -40,6 +40,10 @@ config.ini
 .price_cache.json
 **/.price_cache.json
 
+# Version-check cache (GitHub Releases)
+.version_cache.json
+**/.version_cache.json
+
 # Display settings (user preferences)
 .display_settings.json
 

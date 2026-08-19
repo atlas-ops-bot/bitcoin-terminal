@@ -292,6 +292,17 @@ def _format_time_ago(secs: int) -> str:
         return f"{days}d {hours}h ago"
 
 
+def _format_release_date(iso: str) -> str:
+    """Format an ISO 8601 GitHub release date as 'Apr 15, 2024'."""
+    if not iso:
+        return "—"
+    try:
+        dt = datetime.fromisoformat(iso.replace('Z', '+00:00'))
+        return dt.strftime("%b %d, %Y")
+    except (ValueError, TypeError):
+        return iso[:10]
+
+
 def _format_behind(secs: int) -> str:
     """Format seconds-behind-tip into a human-readable string."""
     if secs < 3600:
@@ -447,9 +458,11 @@ class NodeCard(Static):
         super().__init__(*args, **kwargs)
         self.data: Dict[str, Any] = {}
         self.sync_info: Dict[str, Any] = {}
+        self.version_info: Dict[str, Any] = {}
 
     def update_data(self, blockchain: Dict, network: Dict, uptime: int,
-                    sync_info: Dict = None, last_block_time: int = 0):
+                    sync_info: Dict = None, last_block_time: int = 0,
+                    version_info: Dict = None):
         self.data = {
             'blocks': blockchain.get('blocks', 0),
             'headers': blockchain.get('headers', 0),
@@ -464,6 +477,8 @@ class NodeCard(Static):
             'last_block_time': last_block_time,
         }
         self.sync_info = sync_info or {}
+        if version_info is not None:
+            self.version_info = version_info
         self.refresh()
 
     def show_error(self, msg: str):
@@ -536,6 +551,27 @@ class NodeCard(Static):
         elif ver:
             t.add_row("Version",
                        f"{ver // 10000}.{(ver // 100) % 100}.{ver % 100}")
+
+        # Version comparison rows — populated from cached GitHub data.
+        vi = self.version_info or {}
+        cur_rel = vi.get('current_release') or {}
+        latest_rel = vi.get('latest_release') or {}
+        if cur_rel.get('published_at'):
+            t.add_row(
+                "Released",
+                Text(_format_release_date(cur_rel['published_at']),
+                     style="dim white"))
+        if latest_rel.get('version'):
+            update_avail = vi.get('update_available', False)
+            latest_color = SOFT_YELLOW if update_avail else NEON_GREEN
+            lt = Text()
+            lt.append(latest_rel['version'], style=f"bold {latest_color}")
+            if latest_rel.get('published_at'):
+                lt.append(f"  ({_format_release_date(latest_rel['published_at'])})",
+                          style="dim")
+            if update_avail:
+                lt.append("  ⚠", style=f"bold {SOFT_YELLOW}")
+            t.add_row("Latest", lt)
 
         t.add_row("Uptime", format_uptime(self.data.get('uptime', 0)))
 
@@ -2106,6 +2142,7 @@ class BitcoinTUI(App):
         ("r", "rain",          "Rain"),
         ("c", "toggle_config", "Config"),
         ("l", "view_logs",     "Logs"),
+        ("v", "view_versions", "Versions"),
         ("s", "display_settings", "Display"),
         ("d", "enable_rpc_debug", "Debug"),
     ]
@@ -2136,6 +2173,10 @@ class BitcoinTUI(App):
         # would let subsequent refreshes stack up N threads deep, each
         # holding open sockets and ~8MB of stack.
         self._fetch_in_progress = False
+        # Version tracking — GitHub Releases lookup with disk cache.
+        self._version_checker = VersionChecker()
+        self._version_info: Dict[str, Any] = {}
+        self._version_refresh_in_progress = False
 
     def compose(self) -> ComposeResult:
         yield Header(show_clock=False)
@@ -2234,6 +2275,13 @@ class BitcoinTUI(App):
 
         self.refresh_data()
         self.set_interval(self._refresh_interval, self.refresh_data)
+
+        # Version data: kick a lazy refresh (uses disk cache if fresh)
+        # and re-check every 30 min. Cache TTL is 6 h; this heartbeat
+        # just gives us a chance to pick up new releases without a
+        # dashboard reload.
+        self._refresh_versions()
+        self.set_interval(1800, self._refresh_versions)
 
     def refresh_data(self) -> None:
         if not self.rpc or self._shutting_down:
@@ -2373,11 +2421,17 @@ class BitcoinTUI(App):
             self._block_time_stats['hashrate_dd'] = (
                 (1 - net_hashrate / hr_ath) * 100)
 
+        # ── Version comparison (cheap: pure cache lookup) ──
+        subversion = network.get('subversion', '')
+        if subversion:
+            self._version_info = self._version_checker.compare(subversion)
+
         # ── Update cards ──
         self.node_card.update_data(blockchain, network, uptime,
                                    sync_info=sync_info,
                                    last_block_time=data.get(
-                                       'last_block_time', 0))
+                                       'last_block_time', 0),
+                                   version_info=self._version_info)
         conn_stats = data.get('peer_stats', {})
         self.network_card.update_data(network, peers, conn_stats=conn_stats)
         self.mempool_card.update_data(mempool, is_ibd=is_ibd)
@@ -2508,6 +2562,53 @@ class BitcoinTUI(App):
     def action_view_logs(self) -> None:
         log_path = self._get_log_path()
         self.push_screen(LogScreen(log_path))
+
+    def action_view_versions(self) -> None:
+        """Open the Versions screen (current + latest release info)."""
+        subversion = ''
+        if self.node_card.data and isinstance(self.node_card.data, dict):
+            subversion = self.node_card.data.get('subversion', '')
+
+        def on_return(_result) -> None:
+            # User might have refreshed cache from within the screen;
+            # re-compare so the dashboard picks up any new "Latest" row.
+            if subversion:
+                self._version_info = self._version_checker.compare(subversion)
+                self.node_card.version_info = self._version_info
+                self.node_card.refresh()
+
+        self.push_screen(
+            VersionsScreen(
+                subversion=subversion,
+                datadir=self.datadir,
+                rpc=self.rpc,
+                checker=self._version_checker,
+            ),
+            callback=on_return,
+        )
+
+    def _refresh_versions(self) -> None:
+        """Kick off a background refresh of GitHub release data.
+
+        The VersionChecker itself is TTL-cached to disk — this just
+        gives it a chance to update when the cache goes stale, without
+        blocking a UI tick on network I/O.
+        """
+        if self._version_refresh_in_progress or self._shutting_down:
+            return
+        # If everything is fresh, don't spin up a worker at all.
+        from bitcoin_terminal.versions import IMPLEMENTATIONS as _IMPL
+        if all(self._version_checker.is_fresh(imp) for imp in _IMPL):
+            return
+        self._version_refresh_in_progress = True
+
+        def _worker() -> None:
+            try:
+                self._version_checker.refresh_all(force=False)
+            finally:
+                self._version_refresh_in_progress = False
+
+        self.run_worker(_worker, thread=True, exclusive=False)
 
     def _get_log_path(self) -> Optional[Path]:
         """Resolve debug.log, checking chain subdirectories."""
