@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # ============================================================================
 # Bitcoin Terminal — One-line installer
-# curl -sL https://raw.githubusercontent.com/CRTao/bitcoin-terminal/main/install.sh | bash
+# curl -sL https://raw.githubusercontent.com/atlas-ops-bot/bitcoin-terminal/main/install.sh | bash
 # ============================================================================
 set -e
 
-REPO_URL="https://github.com/CRTao/bitcoin-terminal.git"
+REPO_URL="https://github.com/atlas-ops-bot/bitcoin-terminal.git"
 INSTALL_DIR="$HOME/bitcoin-terminal"
 MIN_PYTHON_MAJOR=3
 MIN_PYTHON_MINOR=8
@@ -42,7 +42,7 @@ cat << 'BANNER'
 BANNER
 printf "${RESET}"
 printf "${DIM}  A modern terminal dashboard for Bitcoin Node monitoring${RESET}\n"
-printf "${DIM}  https://github.com/CRTao/bitcoin-terminal${RESET}\n\n"
+printf "${DIM}  https://github.com/atlas-ops-bot/bitcoin-terminal${RESET}\n\n"
 
 # ── Check: git ─────────────────────────────────────────────────────────
 if ! command -v git &>/dev/null; then

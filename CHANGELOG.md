@@ -9,6 +9,11 @@ Versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [0.1.0-beta.6] — 2026-08-19
 
+### Added
+
+- **Versions screen** (`v`) — New full-screen view that fetches the latest releases for Bitcoin Core, Knots, btcd, bcoin, and Libbitcoin from GitHub and compares against the running node's `subversion`. Two new rows on the NODE card: "Released" (current version's release date) and "Latest" (latest available; yellow ⚠ when an update is available, green otherwise). Release data is cached to disk (6 h TTL) and refreshed in the background every 30 min — never blocks a UI tick, and does zero network I/O when the cache is warm
+- **Pruned-node awareness** — A one-time launch toast surfaces pruned mode when first detected, noting the prune target and oldest retained block height. Replaces the easy-to-miss "PRUNED" suffix on the Storage row with an explicit "Mode" row: "◆ PRUNED  ~N GB target" (yellow) with "Oldest blk", or "◆ FULL" (green) for archival nodes
+
 ### Fixed
 
 - **macOS-wide freeze after long uptime — leaked IOKit client per temperature read** — `_macos_cpu_temp()` called `IOHIDEventSystemClientCreate()` every 5s and never released the returned CF object. Leaked ~17,000 mach ports per 24h; WindowServer/coreservicesd degrade progressively as they pile up, which read as mouse lag and eventual system freeze. Now released via a `try/finally`, ctypes bindings cached at module level, and the reading itself is memoised for 30 s

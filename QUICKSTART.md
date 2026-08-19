@@ -3,7 +3,7 @@
 ## 1. Install
 
 ```bash
-git clone https://github.com/CRTao/bitcoin-terminal.git
+git clone https://github.com/atlas-ops-bot/bitcoin-terminal.git
 cd bitcoin-terminal
 python3 -m venv venv && source venv/bin/activate
 pip install -r requirements.txt
